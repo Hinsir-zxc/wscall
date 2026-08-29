@@ -4,6 +4,30 @@ All notable changes to this project will be documented in this file.
 
 The format is based on Keep a Changelog and the project follows Semantic Versioning.
 
+## [0.7.0] - 2026-08-29
+
+> **Client/server configurability release.** Opens up the previously hard-coded timing and pacing knobs in both the Rust client, the Rust server, and the JS SDK. All defaults are unchanged (10s request/handshake timeouts, 15s heartbeat, 45s idle, 3s–30s reconnect backoff), so upgrading alone does not change behavior. Wire protocol unchanged (v3).
+
+### Added
+
+1. **`WscallClientConfig` timing/pacing knobs (Rust)** — `request_timeout` (default 10s, applies to `call` / `send_event`), `handshake_timeout` (ECDH key exchange + auth handshake, default 10s), `heartbeat_interval` (default 15s), `idle_timeout` (default 45s), `reconnect_base_delay` / `reconnect_max_delay` (defaults 3s / 30s), and `metadata` (default outbound metadata object), each with a `with_*` builder. Long-running workloads (large file transfers, heavy computation, big database queries) no longer hit the fixed 10s ceiling.
+2. **Per-call overrides (Rust)** — new `CallOptions` (`with_timeout` / `with_metadata`) passed via `WscallClient::call_with` / `send_event_with`; `call` / `send_event` keep their signatures and fall back to the config defaults.
+3. **`WscallClientConfig` tuning knobs (JS)** — `heartbeatIntervalMs`, `idleTimeoutMs`, `reconnectBaseDelayMs`, `reconnectMaxDelayMs`, `authTimeoutMs` fields with `withHeartbeatInterval` / `withIdleTimeout` / `withReconnectBaseDelay` / `withReconnectMaxDelay` / `withAuthTimeout` builders (the existing `timeout` / `withTimeout` and per-call `options.timeout` already covered request timeouts).
+4. **`WscallServer` tuning knobs (Rust)** — `with_idle_timeout` (server-wide inbound idle timeout, default 45s; previously only reachable via an auth handler's per-connection `session_timeout`), `with_handshake_timeout` (ECDH key exchange + auth frame wait, default 10s; previously hard-coded in two places), `with_heartbeat_interval` (server-initiated pings, default 15s), and `with_outbound_queue_capacity` (per-connection outbound queue, default 256). `WscallServer` fields are private, so this is fully non-breaking.
+5. Integration tests: `client_config.rs` (request-timeout config, per-call timeout overrides, default-constant preservation, custom/per-call metadata propagation, degenerate timing values) and `server_config.rs` (server-wide idle timeout without auth, handshake timeout on a silent ECDH client, configurable heartbeat cadence).
+
+### Fixed
+
+1. **JS SDK: ChaCha20/AES cipher backends now load automatically** — `@noble/ciphers` is a required dependency, but the encrypt/decrypt paths previously required a manual `initCiphers()` call before any encrypted connection worked (the README quick-start examples would throw on first use). The backends are now lazy-loaded on demand, mirroring the existing `@noble/curves` pattern; `initCiphers()` remains exported for injecting custom backends.
+2. **Degenerate timing configs no longer panic or busy-loop** — a zero `heartbeat_interval` would panic the heartbeat/writer tasks (`tokio::time::interval` rejects zero durations) and a zero `reconnect_base_delay` would degenerate the backoff into a reconnect busy loop. Both are now floored at 1ms on the Rust side; the JS SDK additionally normalizes non-finite values back to the defaults. A zero server `outbound_queue_capacity` is clamped to 1 (a zero-capacity channel stalls every outbound send).
+
+### Compatibility
+
+- **Wire protocol**: unchanged (v3).
+- **Rust public API**: `WscallClientConfig` gains new public fields, which breaks exhaustive struct-literal construction of the config (same 0.x rule as the 0.6.0 enum variants; use `..Default::default()` or the builders). Everything else is additive — `CallOptions`, `call_with`, `send_event_with` are new; existing `call` / `send_event` / `connect` signatures unchanged.
+- **JS SDK API**: additive — new config fields, builders, and constructor options; plain options-object connections keep working.
+- **Server public API**: additive only — four new `with_*` builders on `WscallServer`; the auth handler's per-connection `session_timeout` still overrides the server-wide `idle_timeout`.
+
 ## [0.6.0] - 2026-08-02
 
 > **Security & resilience release.** Introduces connection-level authentication (auth_handler), a server-side rate limiter with IP banning, and O(1) frame-header fast-reject validation. **Wire protocol stays at v3**: 0.6.0 nodes interoperate with 0.5.1 nodes as long as the new auth handshake is not used. The Rust public API gains new `PacketBody`/`MessageType` enum variants, which is a SemVer breaking change under 0.x for exhaustive matches — all four crates must be upgraded **together**. The companion `wscall-client-js` SDK received matching auth support.

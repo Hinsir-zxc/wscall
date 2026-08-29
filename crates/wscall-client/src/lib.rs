@@ -10,7 +10,8 @@ mod client_types;
 /// Main async client type used to connect to a WSCALL server.
 pub use client_runtime::WscallClient;
 pub use client_types::{
-    ClientConnectionEvent, ClientDisconnectEvent, ClientError, EventMessage, WscallClientConfig,
+    CallOptions, ClientConnectionEvent, ClientDisconnectEvent, ClientError, EventMessage,
+    WscallClientConfig,
 };
 /// Shared attachment model used by API calls and events.
 pub use wscall_protocol::FileAttachment;

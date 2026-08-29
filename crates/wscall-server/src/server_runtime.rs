@@ -31,15 +31,18 @@ use crate::server_types::{
 };
 use crate::validation;
 
-const SERVER_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
-const SERVER_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
-const SERVER_OUTBOUND_QUEUE_CAPACITY: usize = 256;
+/// Default inbound idle timeout before an unanswered connection is dropped.
+const SERVER_DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+/// Default server-initiated keep-alive ping interval.
+const SERVER_DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+/// Default per-connection outbound queue capacity.
+const SERVER_DEFAULT_OUTBOUND_QUEUE_CAPACITY: usize = 256;
 /// Default cap on concurrently in-flight request/event handlers per connection.
 const SERVER_DEFAULT_MAX_IN_FLIGHT: usize = 64;
 /// Grace window given to the writer task to flush a close frame before abort.
 const SERVER_CLOSE_GRACE: Duration = Duration::from_millis(500);
-/// Maximum time the server waits for the client to send an auth frame.
-const SERVER_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default timeout for the ECDH key exchange and the auth handshake phases.
+const SERVER_DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 type ApiHandler =
     Arc<dyn Fn(ApiContext) -> BoxFuture<'static, Result<Value, ApiError>> + Send + Sync>;
@@ -232,6 +235,17 @@ pub struct WscallServer {
     rate_limiter: Option<Arc<RateLimiterState>>,
     /// Optional authentication handler invoked during the handshake phase.
     auth_handler: Option<AuthHandler>,
+    /// Inbound idle timeout before an unanswered connection is dropped.
+    /// Overridden per connection by the auth handler's `session_timeout`.
+    idle_timeout: Duration,
+    /// Timeout for the ECDH key exchange and the auth handshake during
+    /// connection setup.
+    handshake_timeout: Duration,
+    /// Interval between server-initiated keep-alive pings.
+    heartbeat_interval: Duration,
+    /// Per-connection outbound queue capacity (backpressure bound for slow
+    /// consumers; sends beyond capacity fail fast instead of buffering).
+    outbound_queue_capacity: usize,
 }
 
 impl Default for WscallServer {
@@ -244,7 +258,9 @@ impl WscallServer {
     /// Creates a new server instance with default settings.
     ///
     /// Defaults: plaintext transport (no encryption), no connection cap,
-    /// 64 max in-flight handlers per connection, 100 MiB max frame size.
+    /// 64 max in-flight handlers per connection, 100 MiB max frame size,
+    /// 45s idle timeout, 10s handshake timeout, 15s heartbeat interval,
+    /// 256-frame outbound queue per connection.
     pub fn new() -> Self {
         Self {
             state: Arc::new(ServerState::new()),
@@ -262,6 +278,10 @@ impl WscallServer {
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             rate_limiter: None,
             auth_handler: None,
+            idle_timeout: SERVER_DEFAULT_IDLE_TIMEOUT,
+            handshake_timeout: SERVER_DEFAULT_HANDSHAKE_TIMEOUT,
+            heartbeat_interval: SERVER_DEFAULT_HEARTBEAT_INTERVAL,
+            outbound_queue_capacity: SERVER_DEFAULT_OUTBOUND_QUEUE_CAPACITY,
         }
     }
 
@@ -340,6 +360,49 @@ impl WscallServer {
     /// See [`RateLimiter`] for configuration details.
     pub fn with_rate_limiter(mut self, limiter: RateLimiter) -> Self {
         self.rate_limiter = Some(Arc::new(limiter.build()));
+        self
+    }
+
+    /// Builder: override the server-wide inbound idle timeout.
+    ///
+    /// A connection is dropped when no inbound frame arrives within this
+    /// window. Defaults to 45s. When an `auth_handler` is configured, its
+    /// per-connection `session_timeout` (see [`AuthOutput`]) still takes
+    /// precedence over this value for authenticated connections.
+    pub fn with_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.idle_timeout = timeout;
+        self
+    }
+
+    /// Builder: override the handshake timeout.
+    ///
+    /// Defaults to 10s. Covers both the X25519 public key exchange (ECDH
+    /// mode) and the wait for the client's `AuthRequest` frame (when an
+    /// `auth_handler` is configured). Raise it for slow networks or heavily
+    /// loaded clients that cannot complete the handshake quickly.
+    pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout;
+        self
+    }
+
+    /// Builder: override the server-initiated keep-alive ping interval.
+    ///
+    /// Defaults to 15s. Keep it well below `idle_timeout` and the clients'
+    /// idle timeouts or the connections will be dropped as idle. Values
+    /// below 1ms are clamped to 1ms.
+    pub fn with_heartbeat_interval(mut self, interval: Duration) -> Self {
+        self.heartbeat_interval = interval;
+        self
+    }
+
+    /// Builder: override the per-connection outbound queue capacity.
+    ///
+    /// Defaults to 256 frames. Outbound sends beyond capacity fail fast
+    /// instead of buffering unboundedly; raise it when broadcasting large
+    /// attachment-heavy events to slow consumers. Values below 1 are clamped
+    /// to 1 (a zero-capacity channel would stall every outbound send).
+    pub fn with_outbound_queue_capacity(mut self, capacity: usize) -> Self {
+        self.outbound_queue_capacity = capacity.max(1);
         self
     }
 
@@ -667,7 +730,7 @@ impl WscallServer {
 
         if let Some(auth_handler) = &self.auth_handler {
             // Wait for the auth frame with a timeout.
-            let next = timeout(SERVER_AUTH_TIMEOUT, websocket.next()).await;
+            let next = timeout(self.handshake_timeout, websocket.next()).await;
             let auth_frame = match next {
                 Ok(Some(Ok(Message::Binary(bytes)))) => bytes,
                 _ => {
@@ -739,7 +802,7 @@ impl WscallServer {
         }
 
         let (mut sink, mut stream) = websocket.split();
-        let (tx, mut rx) = mpsc::channel::<ServerOutbound>(SERVER_OUTBOUND_QUEUE_CAPACITY);
+        let (tx, mut rx) = mpsc::channel::<ServerOutbound>(self.outbound_queue_capacity);
 
         // Store the per-connection entry.
         self.state.clients.insert(
@@ -757,8 +820,11 @@ impl WscallServer {
         // The writer needs the per-connection codec to encode `Packet`
         // variants (ECDH mode).
         let writer_codec = session_codec.clone();
+        let heartbeat_interval = self.heartbeat_interval;
         let mut writer = tokio::spawn(async move {
-            let mut ticker = interval(SERVER_HEARTBEAT_INTERVAL);
+            // Floor at 1ms: `interval` panics on a zero duration, and a
+            // pathological config must not take down the writer task.
+            let mut ticker = interval(heartbeat_interval.max(Duration::from_millis(1)));
             ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
@@ -806,8 +872,8 @@ impl WscallServer {
         let in_flight = Arc::new(Semaphore::new(self.max_in_flight));
 
         // Per-connection idle timeout: the auth handler's session_timeout
-        // (if any) overrides the global SERVER_IDLE_TIMEOUT.
-        let idle_timeout = conn_idle_timeout.unwrap_or(SERVER_IDLE_TIMEOUT);
+        // (if any) overrides the server-wide `idle_timeout`.
+        let idle_timeout = conn_idle_timeout.unwrap_or(self.idle_timeout);
 
         let result = async {
             self.handle()
@@ -1010,7 +1076,7 @@ impl WscallServer {
         let keypair = EcdhKeypair::generate()?;
 
         // 2. Read the client's public key (first binary WebSocket message).
-        let next = timeout(Duration::from_secs(10), websocket.next()).await;
+        let next = timeout(self.handshake_timeout, websocket.next()).await;
         let client_public = match next {
             Ok(Some(Ok(Message::Binary(bytes)))) => parse_peer_public(&bytes).map_err(|_| {
                 ServerError::Protocol(ProtocolError::EcdhHandshake(

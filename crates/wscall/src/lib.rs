@@ -45,6 +45,6 @@ pub use wscall_server::{
 
 #[cfg(feature = "client")]
 pub use wscall_client::{
-    ClientConnectionEvent, ClientDisconnectEvent, ClientError, EventMessage, WscallClient,
-    WscallClientConfig,
+    CallOptions, ClientConnectionEvent, ClientDisconnectEvent, ClientError, EventMessage,
+    WscallClient, WscallClientConfig,
 };

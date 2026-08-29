@@ -207,21 +207,47 @@ let server = WscallServer::new()
 
 Ban behavior: banned IPs are rejected at the TCP level before the WebSocket handshake; route requests on existing connections receive `503 service_busy`; events are silently dropped. Combined with the O(1) frame-header fast-reject, malformed or abusive traffic costs almost nothing to discard.
 
+### Server Tuning (timeouts, pacing, backpressure)
+
+The server's timing and pacing knobs mirror the client-side configuration. Defaults match the previous built-in constants, so upgrading alone changes nothing:
+
+```rust
+use std::time::Duration;
+use wscall::WscallServer;
+
+let server = WscallServer::new()
+    .with_ecdh()
+    // Inbound idle timeout (default 45s). An auth handler's per-connection
+    // `session_timeout` still takes precedence for authenticated connections.
+    .with_idle_timeout(Duration::from_secs(90))
+    // ECDH key exchange + auth handshake timeout (default 10s). Raise for
+    // slow networks or heavily loaded clients.
+    .with_handshake_timeout(Duration::from_secs(20))
+    // Server-initiated keep-alive ping interval (default 15s). Keep it well
+    // below idle timeouts on both sides.
+    .with_heartbeat_interval(Duration::from_secs(10))
+    // Per-connection outbound queue capacity (default 256 frames). Raise
+    // when broadcasting large attachment-heavy events to slow consumers.
+    .with_outbound_queue_capacity(1024);
+```
+
+Together with the client knobs (`request_timeout`, `heartbeat_interval`, `idle_timeout`, …) both ends of a deployment can now be tuned consistently: e.g. a long-idle-timeout setup raises `idle_timeout` + `heartbeat_interval` on both sides, while long-running handlers rely on the client's `request_timeout` / per-call `CallOptions` timeouts.
+
 ## Use As Crates
 
 Depend on only what you need:
 
 ```toml
 [dependencies]
-wscall-server = "0.6.0"
-wscall-client = "0.6.0"
+wscall-server = "0.7.0"
+wscall-client = "0.7.0"
 ```
 
 Or use the facade crate:
 
 ```toml
 [dependencies]
-wscall = { version = "0.6.0", features = ["full"] }
+wscall = { version = "0.7.0", features = ["full"] }
 ```
 
 ## Quick Start
@@ -304,12 +330,52 @@ let config = WscallClientConfig::ecdh()
 let client = WscallClient::connect("ws://primary:9001/socket", config).await?;
 ```
 
+Tunable timeouts and pacing. Long-running workloads (large file transfers,
+heavy computation, big database queries) routinely exceed the built-in 10s
+request timeout — raise the client-wide default, or opt a single call into its
+own timeout with `call_with`:
+
+```rust
+use std::time::Duration;
+use wscall::{CallOptions, WscallClient, WscallClientConfig};
+
+let client = WscallClient::connect(
+    url,
+    WscallClientConfig::ecdh()
+        // Client-wide default for `call` / `send_event` (default: 10s)
+        .with_request_timeout(Duration::from_secs(60))
+        // ECDH + auth handshake timeout (default: 10s)
+        .with_handshake_timeout(Duration::from_secs(15))
+        // Keep-alive ping interval (default: 15s)
+        .with_heartbeat_interval(Duration::from_secs(10))
+        // Inbound idle timeout (default: 45s)
+        .with_idle_timeout(Duration::from_secs(60))
+        // Reconnect backoff range (defaults: 3s..30s)
+        .with_reconnect_base_delay(Duration::from_secs(1))
+        .with_reconnect_max_delay(Duration::from_secs(60)),
+).await?;
+
+// A single slow operation with its own timeout (e.g. a large export)
+let report = client
+    .call_with(
+        "reports.export",
+        json!({ "format": "csv" }),
+        Vec::new(),
+        CallOptions::new().with_timeout(Duration::from_secs(300)),
+    )
+    .await?;
+```
+
+The JS SDK exposes the same knobs: `withTimeout`, `withHeartbeatInterval`,
+`withIdleTimeout`, `withReconnectBaseDelay`, `withReconnectMaxDelay`,
+`withAuthTimeout`, plus per-call `options.timeout`.
+
 Client reconnect behavior:
 
 1. Unexpected disconnects trigger automatic reconnect attempts (controlled by `WscallClientConfig.auto_reconnect`, default `true`).
-2. The first retry waits 3 seconds.
+2. The first retry waits 3 seconds (configurable via `reconnect_base_delay`).
 3. Each later retry doubles the delay (exponential backoff: 3s → 6s → 12s …).
-4. The retry delay is capped at 30 seconds.
+4. The retry delay is capped at 30 seconds (configurable via `reconnect_max_delay`).
 5. A random sub-second jitter is added to each retry to avoid thundering-herd reconnect storms.
 6. Calling `close()` stops reconnect attempts.
 7. Use `WscallClientConfig::default().with_auto_reconnect(false)` to disable automatic reconnection.

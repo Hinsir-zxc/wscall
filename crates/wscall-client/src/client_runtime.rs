@@ -21,8 +21,8 @@ use wscall_protocol::{
 };
 
 use crate::client_types::{
-    ClientConnectionEvent, ClientDisconnectEvent, ClientError, ClientOutbound, EventMessage,
-    WscallClientConfig,
+    CallOptions, ClientConnectionEvent, ClientDisconnectEvent, ClientError, ClientOutbound,
+    EventMessage, WscallClientConfig,
 };
 
 type EventHandler = Arc<dyn Fn(Arc<EventMessage>) -> BoxFuture<'static, Value> + Send + Sync>;
@@ -36,13 +36,10 @@ type PendingSender = oneshot::Sender<Result<Value, ClientError>>;
 /// response dispatch.
 type PendingMap = Arc<DashMap<u64, PendingSender>>;
 
-const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
-const CLIENT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const CLIENT_OUTBOUND_QUEUE_CAPACITY: usize = 256;
-const CLIENT_RECONNECT_BASE_DELAY_SECS: u64 = 3;
-const CLIENT_RECONNECT_MAX_DELAY_SECS: u64 = 30;
 
-/// Metadata attached to every outbound request/event.
+/// Metadata attached to every outbound request/event when the config does not
+/// provide a custom default.
 ///
 /// The JSON object is constructed once and cloned thereafter, avoiding the
 /// repeated map + string allocations that rebuilding `json!({...})` on every
@@ -60,8 +57,13 @@ pub struct WscallClient {
     urls: Arc<[Arc<str>]>,
     /// Index into `urls` of the last successfully connected server.
     last_url_idx: Arc<AtomicUsize>,
-    /// Unified connection configuration (codec, encryption, reconnect, ECDH).
+    /// Unified connection configuration (codec, encryption, reconnect, ECDH,
+    /// timeouts, pacing, default metadata).
     config: WscallClientConfig,
+    /// Cached default metadata object (built once at connect time from
+    /// `config.metadata`, falling back to the built-in default), cloned per
+    /// outbound request/event.
+    default_metadata: Arc<Value>,
     /// Lockless outbound channel handle. Reads via `load_full` never block, so
     /// `send_outbound` no longer takes a read lock and clones an `Option` per call.
     writer: Arc<ArcSwapOption<mpsc::Sender<ClientOutbound>>>,
@@ -70,7 +72,6 @@ pub struct WscallClient {
     event_handlers: Arc<RwLock<std::collections::HashMap<String, Vec<EventHandler>>>>,
     connected_handlers: Arc<RwLock<Vec<ConnectionHandler>>>,
     disconnected_handlers: Arc<RwLock<Vec<DisconnectHandler>>>,
-    default_timeout: Duration,
     is_connected: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     connection_generation: Arc<AtomicU64>,
@@ -120,17 +121,25 @@ impl WscallClient {
             urls.push(Arc::<str>::from(failover.as_str()));
         }
 
+        let default_metadata = Arc::new(
+            config
+                .metadata
+                .clone()
+                .map(Value::Object)
+                .unwrap_or_else(client_metadata),
+        );
+
         let client = Self {
             urls: urls.into(),
             last_url_idx: Arc::new(AtomicUsize::new(0)),
             config,
+            default_metadata,
             writer: Arc::new(ArcSwapOption::new(None)),
             pending_api: Arc::new(DashMap::new()),
             pending_event: Arc::new(DashMap::new()),
             event_handlers: Arc::new(RwLock::new(std::collections::HashMap::new())),
             connected_handlers: Arc::new(RwLock::new(Vec::new())),
             disconnected_handlers: Arc::new(RwLock::new(Vec::new())),
-            default_timeout: Duration::from_secs(10),
             is_connected: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(AtomicBool::new(false)),
             connection_generation: Arc::new(AtomicU64::new(0)),
@@ -258,11 +267,46 @@ impl WscallClient {
         self.disconnected_handlers.write().await.push(handler);
     }
 
+    /// Calls a server API route and awaits its response.
+    ///
+    /// Uses the client-wide [`WscallClientConfig::request_timeout`]
+    /// (default: 10s). For a one-off slow operation — a large file transfer,
+    /// a heavy computation, a big database query — pass a per-call timeout
+    /// via [`WscallClient::call_with`] instead of raising the global default.
     pub async fn call(
         &self,
         route: impl Into<String>,
         params: Value,
         attachments: Vec<FileAttachment>,
+    ) -> Result<Value, ClientError> {
+        self.call_with(route, params, attachments, CallOptions::new())
+            .await
+    }
+
+    /// Calls a server API route with per-call overrides.
+    ///
+    /// `options.timeout` (if set) replaces the client-wide
+    /// `request_timeout` for this single call; `options.metadata` (if set)
+    /// replaces the default outbound metadata object.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # use std::time::Duration;
+    /// # use wscall_client::{CallOptions, WscallClient};
+    /// # async fn example(client: &WscallClient) {
+    /// let options = CallOptions::new().with_timeout(Duration::from_secs(300));
+    /// let _ = client
+    ///     .call_with("files.upload", serde_json::json!({}), Vec::new(), options)
+    ///     .await;
+    /// # }
+    /// ```
+    pub async fn call_with(
+        &self,
+        route: impl Into<String>,
+        params: Value,
+        attachments: Vec<FileAttachment>,
+        options: CallOptions,
     ) -> Result<Value, ClientError> {
         if !self.is_connected.load(Ordering::SeqCst) {
             return Err(ClientError::Disconnected);
@@ -279,7 +323,7 @@ impl WscallClient {
                     route,
                     params,
                     attachments,
-                    metadata: client_metadata(),
+                    metadata: self.outbound_metadata(options.metadata),
                 },
                 self.config.default_encryption,
             )))
@@ -290,7 +334,8 @@ impl WscallClient {
             return Err(ClientError::Disconnected);
         }
 
-        match timeout(self.default_timeout, rx).await {
+        let wait = options.timeout.unwrap_or(self.config.request_timeout);
+        match timeout(wait, rx).await {
             Ok(result) => result.map_err(|_| ClientError::Disconnected)?,
             Err(_) => {
                 self.pending_api.remove(&request_id);
@@ -299,11 +344,32 @@ impl WscallClient {
         }
     }
 
+    /// Emits an event to the server and awaits its ACK.
+    ///
+    /// Uses the client-wide [`WscallClientConfig::request_timeout`]
+    /// (default: 10s); see [`WscallClient::send_event_with`] for per-call
+    /// overrides.
     pub async fn send_event(
         &self,
         name: impl Into<String>,
         data: Map<String, Value>,
         attachments: Vec<FileAttachment>,
+    ) -> Result<Value, ClientError> {
+        self.send_event_with(name, data, attachments, CallOptions::new())
+            .await
+    }
+
+    /// Emits an event to the server with per-call overrides.
+    ///
+    /// `options.timeout` (if set) replaces the client-wide `request_timeout`
+    /// for this single event; `options.metadata` (if set) replaces the
+    /// default outbound metadata object.
+    pub async fn send_event_with(
+        &self,
+        name: impl Into<String>,
+        data: Map<String, Value>,
+        attachments: Vec<FileAttachment>,
+        options: CallOptions,
     ) -> Result<Value, ClientError> {
         if !self.is_connected.load(Ordering::SeqCst) {
             return Err(ClientError::Disconnected);
@@ -319,7 +385,7 @@ impl WscallClient {
                     name: name.into(),
                     data,
                     attachments,
-                    metadata: client_metadata(),
+                    metadata: self.outbound_metadata(options.metadata),
                     expect_ack: true,
                 },
                 self.config.default_encryption,
@@ -331,12 +397,22 @@ impl WscallClient {
             return Err(ClientError::Disconnected);
         }
 
-        match timeout(self.default_timeout, rx).await {
+        let wait = options.timeout.unwrap_or(self.config.request_timeout);
+        match timeout(wait, rx).await {
             Ok(result) => result.map_err(|_| ClientError::Disconnected)?,
             Err(_) => {
                 self.pending_event.remove(&event_id);
                 Err(ClientError::Timeout)
             }
+        }
+    }
+
+    /// Resolves the metadata object for one outbound request/event: a
+    /// per-call override, else the config-level default cached at connect.
+    fn outbound_metadata(&self, per_call: Option<Map<String, Value>>) -> Value {
+        match per_call {
+            Some(metadata) => Value::Object(metadata),
+            None => (*self.default_metadata).clone(),
         }
     }
 
@@ -498,7 +574,7 @@ impl WscallClient {
             reconnect_attempt = reconnect_attempt.saturating_add(1);
             // Exponential backoff plus a random sub-second jitter to avoid
             // synchronized reconnect storms when many clients recover together.
-            sleep(Self::reconnect_delay(reconnect_attempt) + Self::reconnect_jitter()).await;
+            sleep(self.reconnect_delay(reconnect_attempt) + self.reconnect_jitter()).await;
         }
     }
 
@@ -552,7 +628,7 @@ impl WscallClient {
                 .map_err(|e| ClientError::ConnectionClosed(e.to_string()))?;
 
             // Read the server's 32-byte public key.
-            let next = timeout(Duration::from_secs(10), socket.next()).await;
+            let next = timeout(self.config.handshake_timeout, socket.next()).await;
             let server_public = match next {
                 Ok(Some(Ok(Message::Binary(bytes)))) => parse_peer_public(&bytes)?,
                 _ => {
@@ -582,7 +658,7 @@ impl WscallClient {
                 .await
                 .map_err(|e| ClientError::ConnectionClosed(e.to_string()))?;
 
-            let next = timeout(Duration::from_secs(10), socket.next()).await;
+            let next = timeout(self.config.handshake_timeout, socket.next()).await;
             let response_frame = match next {
                 Ok(Some(Ok(Message::Binary(bytes)))) => bytes,
                 _ => {
@@ -673,7 +749,14 @@ impl WscallClient {
         let heartbeat_tx = tx.clone();
         let heartbeat_signal = Arc::clone(&disconnect_signal);
         tokio::spawn(async move {
-            let mut ticker = interval(CLIENT_HEARTBEAT_INTERVAL);
+            // Floor at 1ms: `interval` panics on a zero duration, and a
+            // pathological config must not take down the heartbeat task.
+            let mut ticker = interval(
+                heartbeat_client
+                    .config
+                    .heartbeat_interval
+                    .max(Duration::from_millis(1)),
+            );
             ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
             loop {
                 ticker.tick().await;
@@ -704,7 +787,7 @@ impl WscallClient {
         let reader_signal = Arc::clone(&disconnect_signal);
         tokio::spawn(async move {
             let error = loop {
-                let next_message = timeout(CLIENT_IDLE_TIMEOUT, stream.next()).await;
+                let next_message = timeout(reader_client.config.idle_timeout, stream.next()).await;
                 let message = match next_message {
                     Ok(Some(message)) => message,
                     Ok(None) => {
@@ -818,7 +901,7 @@ impl WscallClient {
             reason,
             will_reconnect: !self.shutdown.load(Ordering::SeqCst) && self.config.auto_reconnect,
             retry_after: (!self.shutdown.load(Ordering::SeqCst) && self.config.auto_reconnect)
-                .then_some(Self::reconnect_delay(1)),
+                .then_some(self.reconnect_delay(1)),
         })
         .await;
 
@@ -843,18 +926,23 @@ impl WscallClient {
     /// Deterministic exponential backoff (without jitter) used for the reported
     /// `retry_after`. The supervisor adds jitter on top of this value so the
     /// displayed estimate stays stable while the actual sleep is randomized.
-    fn reconnect_delay(attempt: u32) -> Duration {
+    fn reconnect_delay(&self, attempt: u32) -> Duration {
         let attempt = attempt.max(1);
         let exponent = (attempt - 1).min(6);
-        let seconds = CLIENT_RECONNECT_BASE_DELAY_SECS
-            .saturating_mul(1u64 << exponent)
-            .min(CLIENT_RECONNECT_MAX_DELAY_SECS);
-        Duration::from_secs(seconds)
+        // Floor the base at 1ms: a zero base would keep the computed delay at
+        // zero forever, turning the reconnect supervisor into a busy loop.
+        let base = self
+            .config
+            .reconnect_base_delay
+            .max(Duration::from_millis(1));
+        base.checked_mul(1u32 << exponent)
+            .filter(|delay| *delay <= self.config.reconnect_max_delay)
+            .unwrap_or(self.config.reconnect_max_delay)
     }
 
     /// Random sub-second jitter in `[0, base/2)` to de-synchronize reconnecting
     /// clients and avoid thundering-herd spikes against a recovering server.
-    fn reconnect_jitter() -> Duration {
+    fn reconnect_jitter(&self) -> Duration {
         // OS-provided randomness keeps the jitter uncorrelated across clients;
         // the previous wall-clock nanosecond source could collide for clients
         // reconnecting in the same instant. Falls back to zero jitter (still
@@ -864,7 +952,7 @@ impl WscallClient {
             Ok(()) => u32::from_le_bytes(buf) as u64,
             Err(_) => 0,
         };
-        let max_nanos = (CLIENT_RECONNECT_BASE_DELAY_SECS * 1_000_000_000) / 2;
+        let max_nanos = self.config.reconnect_base_delay.as_nanos() as u64 / 2;
         Duration::from_nanos(nanos % max_nanos.max(1))
     }
 
