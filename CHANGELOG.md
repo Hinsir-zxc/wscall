@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 The format is based on Keep a Changelog and the project follows Semantic Versioning.
 
+## [Unreleased]
+
 ## [0.7.0] - 2026-08-29
 
 > **Client/server configurability release.** Opens up the previously hard-coded timing and pacing knobs in both the Rust client, the Rust server, and the JS SDK. All defaults are unchanged (10s request/handshake timeouts, 15s heartbeat, 45s idle, 3s–30s reconnect backoff), so upgrading alone does not change behavior. Wire protocol unchanged (v3).
