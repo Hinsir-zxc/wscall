@@ -67,6 +67,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let use_ecdh = std::env::args().any(|a| a == "--ecdh");
     // --rate-limit: enable per-connection and per-IP rate limiting.
     let use_rate_limit = std::env::args().any(|a| a == "--rate-limit");
+    // --port <n>: override the listen port (default 9001). Useful when 9001 is
+    // already taken by another local service (e.g. the chat server).
+    let port: u16 = std::env::args()
+        .position(|a| a == "--port")
+        .and_then(|i| std::env::args().nth(i + 1))
+        .map(|v| v.parse().expect("--port expects a number"))
+        .unwrap_or(9001);
 
     let mut server = if use_ecdh {
         println!("starting server in ECDH mode (dynamic key agreement)");
@@ -251,6 +258,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    server.listen("127.0.0.1:9001").await?;
+    let addr = format!("127.0.0.1:{port}");
+    println!("listening on ws://{addr}/socket");
+    server.listen(&addr).await?;
     Ok(())
 }

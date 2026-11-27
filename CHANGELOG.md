@@ -6,6 +6,10 @@ The format is based on Keep a Changelog and the project follows Semantic Version
 
 ## [Unreleased]
 
+### Changed
+
+1. **`demo_server` example accepts `--port <n>`** — it used to bind `127.0.0.1:9001` unconditionally, which is the same port a local chat server listens on, so the two could not run side by side. The default is unchanged (9001), the bound address is now printed, and `wscall-client-js/scripts/e2e-browser-bundle.mjs` uses the flag to drive its ECDH and PSK runs on 9002 / 9003.
+
 ## [0.7.0] - 2026-08-29
 
 > **Client/server configurability release.** Opens up the previously hard-coded timing and pacing knobs in both the Rust client, the Rust server, and the JS SDK. All defaults are unchanged (10s request/handshake timeouts, 15s heartbeat, 45s idle, 3s–30s reconnect backoff), so upgrading alone does not change behavior. Wire protocol unchanged (v3).
