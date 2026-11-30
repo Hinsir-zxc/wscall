@@ -11,7 +11,8 @@
 //! ```
 //!
 //! Use the `server` feature for `WscallServer`, the `client` feature for
-//! `WscallClient`, or `full` to enable both.
+//! `WscallClient`, or `full` to enable both. Add `tls` to terminate TLS on the
+//! server (`with_tls_pem`) or to let the client dial `wss://` URLs.
 
 /// Shared protocol types and frame codec.
 pub mod protocol {
@@ -42,6 +43,11 @@ pub use wscall_server::{
     RateLimiter, ServerConnectionContext, ServerDisconnectContext, ServerError, ServerHandle,
     ValidateParams, WscallServer, rate_limiter, validation,
 };
+
+#[cfg(all(feature = "server", feature = "tls"))]
+/// The rustls crate as pinned by this workspace, so enabling `tls` does not
+/// require callers to add a version-matched rustls dependency of their own.
+pub use wscall_server::rustls;
 
 #[cfg(feature = "client")]
 pub use wscall_client::{

@@ -6,9 +6,34 @@ The format is based on Keep a Changelog and the project follows Semantic Version
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-01
+
+> **Transport TLS release.** The server can now terminate TLS itself via rustls, and the Rust client can dial `wss://`. Both are opt-in feature flags, so a default build still links no crypto backend at all. **Wire protocol unchanged (v3)** — TLS sits below the frame codec, so 0.7.1 nodes interoperate with 0.7.0 nodes exactly as before. Everything here is additive: no signature, no default behavior, and no existing build changes, so a 0.7.0 consumer upgrades without touching its code. It ships on the patch slot deliberately — the release only *adds*, and `wscall-protocol` has no source changes, so the family can move without a protocol republish. The consequence to know about: caret consumers (`wscall = "0.7"`) pick this up on a plain `cargo update`, which is the first time rustls and ring enter their dependency graph.
+
+### Added
+
+1. **Server-side TLS termination** — `WscallServer::with_tls_pem(cert_pem, key_pem)` enables `wss://` on the framework's own port, so a reverse proxy is no longer required for transport security. The PEM material is parsed while the server is still being assembled (a mismatched certificate/key pair, an empty file, or a keyless certificate fails immediately instead of on the first handshake); fullchain files from an ACME client work as-is, and both PKCS#8 and SEC1 keys are accepted. The internal stream type is now `MaybeTlsStream`, which is why the server crate's `tls` feature exists.
+2. **`WscallServer::with_tls_config(Arc<rustls::ServerConfig>)`** — the escape hatch for anything the PEM helper does not cover: ALPN, several hostnames through SNI, custom cipher suites, client certificates. `wscall_server::rustls` (and `wscall::rustls` through the facade) is re-exported from the `tls` feature so callers do not have to pin a matching rustls version to build a config.
+3. **`WscallServer::is_tls()`** — reports whether the listener will speak `wss://` or `ws://`; it always returns `false` in a build without the `tls` feature, so calling code does not need its own `cfg` guard. `listen()` now prints the matching scheme in its startup log line.
+4. **`tls` feature on `wscall-client`** — pulls in the rustls backend for `tokio-tungstenite`, so `WscallClient::connect("wss://…")` works. No client code changed: the URL scheme was already passed straight through to `connect_async`. Trust anchors come from webpki-roots.
+5. **`tls` feature on the `wscall` facade** — enables it on whichever half is selected (`features = ["server", "tls"]`, `["client", "tls"]`, or `["full", "tls"]`).
+6. **`demo_server` accepts `--cert <path> --key <path>`** — drives the new TLS path locally; if the binary was built without the `tls` feature the flags fail fast with an explicit message rather than silently listening in plaintext.
+7. Integration tests: `tls.rs` (six cases — a full authenticated RPC round trip over `wss://`, a plaintext client refused by a TLS listener, invalid TLS material rejected before `listen()`, an untrusted certificate refused by the client, a stalled handshake reclaimed without harming the listener, and `is_tls()` tracking the configured mode). Self-signed fixtures come from `rcgen`, and the untrusted-certificate case proves the client actually validates rather than silently accepting.
+
 ### Changed
 
 1. **`demo_server` example accepts `--port <n>`** — it used to bind `127.0.0.1:9001` unconditionally, which is the same port a local chat server listens on, so the two could not run side by side. The default is unchanged (9001), the bound address is now printed, and `wscall-client-js/scripts/e2e-browser-bundle.mjs` uses the flag to drive its ECDH and PSK runs on 9002 / 9003.
+2. **Server connections are upgraded inside their own task** — the TLS handshake runs after `accept()` returns, inside the per-connection task and bounded by the existing `handshake_timeout` (default 10s). A client that stalls mid-handshake therefore cannot delay the next incoming connection.
+3. **CI now also builds the feature-off paths** — `cargo clippy --workspace --all-targets` and `cargo test --workspace` joined the all-features runs, since the `tls` feature is opt-in and an earlier cfg mistake would only have surfaced for downstream users who build without TLS.
+
+### Compatibility
+
+- **Wire protocol**: unchanged (v3). TLS is a transport layer below the frame codec, and the two features are independent — `wss://` with a plaintext frame codec, or `ws://` with ECDH frames, both still work.
+- **Server public API**: additive — `with_tls_pem`, `with_tls_config`, and `is_tls` are new methods, and the stream type that carries TLS (`MaybeTlsStream`) stays `pub(crate)`. One narrow caveat for consumers that turn the new feature on: `ServerError` gains a `TlsConfig(String)` variant, so an exhaustive `match` written against 0.7.x needs a new arm *once `tls` is enabled*. Default builds do not see the variant, and the enum is otherwise unchanged; `WscallServer` fields stay private and no existing signature moved.
+- **Client public API**: additive only — a `tls` feature, no signature changes.
+- **Peer addressing**: with a TLS listener in place, connections arrive directly at this process, so `peer_ip()` reports the real client address again instead of a proxy's. Rate-limit windows, IP bans, and IP-bound credentials follow the same rule as an unproxied deployment; existing `trust_proxy` / forwarded-header behavior is untouched.
+- **Default builds**: `cargo tree -p wscall-server` without the feature pulls in no rustls crates, and the client keeps its previous dependency set.
+- **Workspace**: `wscall-protocol` has no source changes in this release, so every pin on it stays at `0.7.0` and the crate does not need to be republished. `wscall-server`, `wscall-client`, and the `wscall` facade move to `0.7.1` together because the workspace shares one version field, and the facade's pins on server/client must carry `0.7.1`: its `tls` feature forwards into theirs, and a pin low enough to resolve to the published 0.7.0 fails feature resolution instead.
 
 ## [0.7.0] - 2026-08-29
 

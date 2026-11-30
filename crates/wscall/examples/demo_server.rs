@@ -12,6 +12,13 @@ use wscall::{
 
 const DEMO_CHACHA20_KEY: [u8; 32] = [0x42; 32];
 
+/// Reads the value that follows `name` on the command line.
+fn arg_value(name: &str) -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    let index = args.iter().position(|arg| arg == name)?;
+    args.get(index + 1).cloned()
+}
+
 wscall_server::wscall_regex_validator!(
     validate_username,
     r"^[a-zA-Z][a-zA-Z0-9_]{2,15}$",
@@ -107,6 +114,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // discarded.
                 .ban_duration(Duration::from_secs(30)),
         );
+    }
+
+    // --cert <path> --key <path>: terminate TLS inside this process instead of
+    // behind a reverse proxy, so a browser can dial wss://<host>:<port>/socket
+    // directly. Requires the `tls` feature.
+    #[cfg(feature = "tls")]
+    {
+        let cert = arg_value("--cert");
+        let key = arg_value("--key");
+        match (cert, key) {
+            (Some(cert), Some(key)) => {
+                let cert_pem = std::fs::read(&cert)
+                    .unwrap_or_else(|error| panic!("cannot read {cert}: {error}"));
+                let key_pem = std::fs::read(&key)
+                    .unwrap_or_else(|error| panic!("cannot read {key}: {error}"));
+                server = server
+                    .with_tls_pem(&cert_pem, &key_pem)
+                    .expect("tls material should load");
+                println!("tls enabled: cert={cert} key={key}");
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                panic!("--cert and --key must be given together");
+            }
+            (None, None) => {}
+        }
+    }
+    #[cfg(not(feature = "tls"))]
+    {
+        if arg_value("--cert").is_some() || arg_value("--key").is_some() {
+            panic!("this binary was built without the `tls` feature");
+        }
     }
 
     server.on_connected(|ctx| async move {
@@ -259,7 +297,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let addr = format!("127.0.0.1:{port}");
-    println!("listening on ws://{addr}/socket");
+    let scheme = if server.is_tls() { "wss" } else { "ws" };
+    println!("listening on {scheme}://{addr}/socket");
     server.listen(&addr).await?;
     Ok(())
 }

@@ -31,3 +31,13 @@ jobs:
 
       - name: Run tests
         run: cargo test --workspace --all-features
+
+      # `tls` is opt-in, so the all-features run above never compiles the
+      # feature-off code paths (the plaintext stream variant and the `is_tls`
+      # fallback). These two steps guard against a cfg mistake that only breaks
+      # downstream users who build without TLS.
+      - name: Run clippy with default features
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run tests with default features
+        run: cargo test --workspace

@@ -15,15 +15,24 @@ categories = ["network-programming", "web-programming::websocket", "asynchronous
 [package.metadata.docs.rs]
 all-features = true
 
+[features]
+# TLS termination inside the framework. Off by default so deployments that keep
+# tls at a reverse proxy do not pay for the rustls dependency tree.
+tls = ["dep:rustls", "dep:tokio-rustls", "dep:rustls-pemfile", "dep:rustls-pki-types"]
+
 [dependencies]
 bytes.workspace = true
 dashmap.workspace = true
 futures-util.workspace = true
 regex.workspace = true
+rustls = { workspace = true, optional = true }
+rustls-pemfile = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls = { workspace = true, optional = true }
 tokio-tungstenite.workspace = true
 tracing.workspace = true
 uuid.workspace = true

@@ -19,7 +19,7 @@ WSCALL targets **real-time, bidirectional, connection-oriented** communication w
 
 1. You need server push *and* client RPC on the same connection.
 2. You value a compact binary wire format over human-readable HTTP/JSON.
-3. You want built-in encryption (ChaCha20/AES-256-GCM/ECDH) without TLS termination complexity.
+3. You want built-in encryption (ChaCha20/AES-256-GCM/ECDH), optionally stacked on transport TLS that the framework terminates itself.
 4. You need token-based connection authentication with per-connection identity context visible to every handler.
 5. You prefer “routes + filters + events” framework ergonomics over raw WebSocket handling.
 6. You need automatic reconnection with failover across multiple server nodes.
@@ -33,7 +33,7 @@ WSCALL targets **real-time, bidirectional, connection-oriented** communication w
 | Server push | Native event broadcast & targeted push | Server streaming (per-call) | Not built-in | Not built-in (needs SSE/WS) |
 | Wire format | Compact binary frame + JSON envelope | Protobuf (IDL-required) | JSON text | JSON text |
 | Schema / IDL | None required (dynamic JSON params) | `.proto` + codegen | None | OpenAPI (optional) |
-| Encryption | Built-in ChaCha20 / AES-256-GCM / ECDH at frame level | TLS (transport level) | TLS | TLS |
+| Encryption | Built-in ChaCha20 / AES-256-GCM / ECDH at frame level, optional TLS (rustls) on the transport | TLS (transport level) | TLS | TLS |
 | Authentication | Built-in credential handshake during connection setup, identity context injected into handlers | Per-service (tokens/mTLS, app-managed) | App-managed (headers) | App-managed (headers) |
 | Connection model | Long-lived, heartbeat keep-alive, auto-reconnect | Per-call or long-lived streams | Stateless per-request | Stateless per-request |
 | Bidirectionality | Full-duplex on a single connection | Full-duplex via streams | Client-initiated only | Client-initiated only |
@@ -45,7 +45,7 @@ WSCALL targets **real-time, bidirectional, connection-oriented** communication w
 
 1. **Zero-codegen developer experience** — define a route with a closure; no `.proto` files, no build-step code generation. Typed params are opt-in via `typed_route` / `validated_route`.
 2. **Events as a first-class citizen** — `broadcast_event` / `send_event_to` / `on_event` / event ACK are protocol-level primitives, not an afterthought layered on top of streaming.
-3. **Frame-level encryption without TLS** — useful for intranet deployments, WebSocket tunnels through plain proxies, or scenarios where TLS termination is impractical.
+3. **Frame-level encryption with or without TLS** — the cipher layer works on a plain `ws://` socket, which is useful for intranet deployments and WebSocket tunnels through plain proxies; since 0.7.1 the two layers can also be combined, so a hard proxy-independent payload guarantee and transport TLS are not mutually exclusive.
 4. **Handshake-time authentication** — credentials are verified before a connection goes live, and the resulting identity context (user ID, roles, permissions…) is available to every route and event handler with zero-copy reads.
 5. **Single dependency, small footprint** — the facade crate `wscall` with `features = ["full"]` pulls in the entire framework; no sidecar proxies, no external schema registry.
 6. **Rust + JavaScript dual SDK** — the same binary protocol serves Rust backends and browser/Node.js frontends without a translation layer.
@@ -233,21 +233,51 @@ let server = WscallServer::new()
 
 Together with the client knobs (`request_timeout`, `heartbeat_interval`, `idle_timeout`, …) both ends of a deployment can now be tuned consistently: e.g. a long-idle-timeout setup raises `idle_timeout` + `heartbeat_interval` on both sides, while long-running handlers rely on the client's `request_timeout` / per-call `CallOptions` timeouts.
 
+### Transport TLS (0.7.1+)
+
+The server can terminate TLS itself, so clients dial `wss://<host>:<port>/socket` on the framework's own port instead of relying on a reverse proxy to do the handshake. This is opt-in: without the feature, nothing from rustls is compiled in.
+
+```toml
+[dependencies]
+wscall = { version = "0.7.1", features = ["server", "tls"] }
+```
+
+```rust
+use wscall::WscallServer;
+
+let server = WscallServer::new()
+    .with_ecdh()
+    .with_tls_pem(
+        &std::fs::read("/etc/myservice/tls/fullchain.pem").unwrap(),
+        &std::fs::read("/etc/myservice/tls/privkey.pem").unwrap(),
+    )
+    .unwrap();
+
+// From here on the listener speaks wss://.
+// server.listen("0.0.0.0:9001").await?;
+```
+
+- `with_tls_pem` parses the material immediately, so a mismatched certificate/key pair fails while the server is still being assembled rather than when the first client arrives. A fullchain file from an ACME client works as-is, and PKCS#8 or SEC1 keys are both accepted.
+- `with_tls_config(Arc<rustls::ServerConfig>)` is the escape hatch for ALPN, several hostnames via SNI, or client certificates. `wscall_server::rustls` is re-exported so callers do not have to pin a matching rustls version themselves.
+- The handshake is bounded by `handshake_timeout`, the same budget the ECDH and auth phases get, and it runs inside the per-connection task so a client that stalls mid-handshake cannot block the accept loop.
+- Because connections reach this process directly, `peer_ip()` reports the real client address again: the per-IP rate limiter, IP bans, and IP-bound credentials behave as they would without a proxy in front.
+- Rotating a certificate requires a restart, since the configuration is captured once when the server is built. Hot reload, an SNI resolver, OCSP stapling, and client-certificate validation are all out of scope for this release.
+
 ## Use As Crates
 
 Depend on only what you need:
 
 ```toml
 [dependencies]
-wscall-server = "0.7.0"
-wscall-client = "0.7.0"
+wscall-server = "0.7.1"
+wscall-client = "0.7.1"
 ```
 
 Or use the facade crate:
 
 ```toml
 [dependencies]
-wscall = { version = "0.7.0", features = ["full"] }
+wscall = { version = "0.7.1", features = ["full"] }
 ```
 
 ## Quick Start
@@ -400,6 +430,9 @@ cargo run -p wscall --example demo_server --features server -- --ecdh
 
 # ECDH mode with rate limiting (per-connection + per-IP, 30s bans)
 cargo run -p wscall --example demo_server --features server -- --ecdh --rate-limit
+
+# ECDH mode over wss:// (needs --features tls; any PEM pair works, self-signed is fine locally)
+cargo run -p wscall --example demo_server --features server,tls -- --ecdh --cert cert.pem --key key.pem
 ```
 
 In another terminal, run the demo client:
@@ -420,6 +453,15 @@ node demo/demo.js
 
 # ECDH mode
 node demo/demo.js --ecdh
+```
+
+Both demo clients hard-code a `ws://` endpoint, and the Rust client validates a server certificate
+against the webpki-roots set — so reaching the `wss://` demo server from Node means swapping the
+URL in `demo/demo.js` and exporting the self-signed certificate as a trust anchor
+(`NODE_EXTRA_CA_CERTS=cert.pem`). The automated coverage for that path lives in `tests/tls.rs`:
+
+```bash
+cargo test -p wscall --features full,tls --test tls
 ```
 
 The demos exercise:
@@ -465,6 +507,10 @@ Recommended checks before publishing or merging:
 cargo fmt --all --check
 cargo clippy --workspace --all-features --all-targets -- -D warnings
 cargo test --workspace --all-features
+
+# `tls` is opt-in, so the feature-off paths need their own pass
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
 ## Publishing Checklist
@@ -493,3 +539,5 @@ Version history is tracked in `CHANGELOG.md`.
 5. The auth handshake requires both ends on 0.6.0+ (or newer); servers without `auth_handler` interoperate with older clients unchanged.
 6. Rate-limit windows use fixed periods (counters reset when the window elapses); sliding-window accounting is not implemented.
 7. JavaScript client SDK is available at `wscall-client-js`; it supports PSK and ECDH modes, plus the credential handshake.
+8. TLS is terminated with a single configuration captured at build time: no hot reload (rotating a certificate means a restart), no SNI resolver, OCSP stapling, or client-certificate validation. `with_tls_config` covers the cases that need more control.
+9. The client-side `tls` feature trusts the webpki-roots set; a private CA needs `with_tls_config`-style injection, which the client does not expose yet.

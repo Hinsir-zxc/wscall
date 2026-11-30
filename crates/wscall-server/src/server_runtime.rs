@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 use std::future::Future;
+#[cfg(feature = "tls")]
+use std::io;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -29,6 +31,7 @@ use crate::server_types::{
     ServerConnectionContext, ServerDisconnectContext, ServerError, ServerHandle, ServerOutbound,
     ServerState,
 };
+use crate::tls::MaybeTlsStream;
 use crate::validation;
 
 /// Default inbound idle timeout before an unanswered connection is dropped.
@@ -246,6 +249,10 @@ pub struct WscallServer {
     /// Per-connection outbound queue capacity (backpressure bound for slow
     /// consumers; sends beyond capacity fail fast instead of buffering).
     outbound_queue_capacity: usize,
+    /// TLS acceptor applied to every accepted connection, `None` keeping the
+    /// listener plaintext. Only present with the `tls` feature.
+    #[cfg(feature = "tls")]
+    tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
 }
 
 impl Default for WscallServer {
@@ -282,6 +289,8 @@ impl WscallServer {
             handshake_timeout: SERVER_DEFAULT_HANDSHAKE_TIMEOUT,
             heartbeat_interval: SERVER_DEFAULT_HEARTBEAT_INTERVAL,
             outbound_queue_capacity: SERVER_DEFAULT_OUTBOUND_QUEUE_CAPACITY,
+            #[cfg(feature = "tls")]
+            tls_acceptor: None,
         }
     }
 
@@ -298,6 +307,55 @@ impl WscallServer {
         // negotiated session keys.
         self.default_encryption = EncryptionKind::ChaCha20;
         self
+    }
+
+    /// Terminates TLS inside the server from PEM certificate material.
+    ///
+    /// `cert_pem` carries the leaf certificate followed by any intermediates (an
+    /// ACME fullchain file works as-is) and `key_pem` the private key. Both are
+    /// parsed immediately, so a malformed or mismatched pair is returned as an
+    /// error here instead of surfacing later inside [`Self::listen`].
+    ///
+    /// Clients then connect through `wss://<host>:<port>/socket`. Because those
+    /// connections arrive at this process directly, `peer_addr` reports the real
+    /// client address rather than the address of an upstream proxy, which is what
+    /// per-IP rate limiting and IP-bound credentials rely on.
+    ///
+    /// Rotating the certificate requires rebuilding the server: the configuration
+    /// is captured once here and shared by every connection afterwards.
+    #[cfg(feature = "tls")]
+    pub fn with_tls_pem(self, cert_pem: &[u8], key_pem: &[u8]) -> Result<Self, ServerError> {
+        let config = crate::tls::server_config_from_pem(cert_pem, key_pem)?;
+        Ok(self.with_tls_config(config))
+    }
+
+    /// Terminates TLS using a pre-built `rustls::ServerConfig`.
+    ///
+    /// Escape hatch for settings this crate does not expose directly, such as
+    /// ALPN protocols, an SNI resolver serving several hostnames, or a custom
+    /// verifier for client certificates.
+    #[cfg(feature = "tls")]
+    pub fn with_tls_config(mut self, config: Arc<rustls::ServerConfig>) -> Self {
+        self.tls_acceptor = Some(tokio_rustls::TlsAcceptor::from(config));
+        self
+    }
+
+    /// Whether this server terminates TLS itself.
+    ///
+    /// Reports `false` when the crate is built without the `tls` feature, so
+    /// callers can branch on it without carrying a `cfg` of their own.
+    #[cfg(feature = "tls")]
+    pub fn is_tls(&self) -> bool {
+        self.tls_acceptor.is_some()
+    }
+
+    /// Whether this server terminates TLS itself.
+    ///
+    /// Reports `false` when the crate is built without the `tls` feature, so
+    /// callers can branch on it without carrying a `cfg` of their own.
+    #[cfg(not(feature = "tls"))]
+    pub fn is_tls(&self) -> bool {
+        false
     }
 
     /// Enables ChaCha20-Poly1305 encryption with a pre-shared 32-byte key.
@@ -632,10 +690,12 @@ impl WscallServer {
     /// writer pair, heartbeat, and idle-timeout logic.
     ///
     /// The address format is a standard socket address, e.g. `"0.0.0.0:9000"`.
-    /// Clients connect via `ws://<host>:<port>/socket`.
+    /// Clients connect via `ws://<host>:<port>/socket`, or `wss://` when TLS was
+    /// enabled through [`Self::with_tls_pem`] / [`Self::with_tls_config`].
     pub async fn listen(self, address: &str) -> Result<(), ServerError> {
         let listener = TcpListener::bind(address).await?;
-        tracing::info!(%address, "wscall server listening on ws://{address}/socket");
+        let scheme = if self.is_tls() { "wss" } else { "ws" };
+        tracing::info!(%address, "wscall server listening on {scheme}://{address}/socket");
 
         let shared = Arc::new(self);
         let conn_sem = shared
@@ -676,6 +736,16 @@ impl WscallServer {
             let server = Arc::clone(&shared);
             tokio::spawn(async move {
                 let _permit = permit;
+                // The TLS handshake runs inside the task on purpose: negotiating
+                // it in the accept loop would let a slow or stalled client hold
+                // up every other inbound connection behind it.
+                let stream = match server.upgrade_stream(stream).await {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        tracing::debug!(?error, ?peer, "tls handshake failed");
+                        return;
+                    }
+                };
                 if let Err(error) = server.serve_connection(stream, peer).await {
                     tracing::warn!(?error, ?peer, "connection failed");
                 }
@@ -683,9 +753,26 @@ impl WscallServer {
         }
     }
 
+    /// Turns an accepted TCP connection into the stream the WebSocket layer runs
+    /// on, negotiating TLS first when an acceptor is configured.
+    ///
+    /// The handshake is bounded by `handshake_timeout`, the same budget the ECDH
+    /// and auth phases get, so a client that completes TCP but never finishes TLS
+    /// cannot pin a task indefinitely.
+    async fn upgrade_stream(&self, stream: TcpStream) -> Result<MaybeTlsStream, ServerError> {
+        #[cfg(feature = "tls")]
+        if let Some(acceptor) = &self.tls_acceptor {
+            let tls = timeout(self.handshake_timeout, acceptor.accept(stream))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tls handshake timed out"))?;
+            return Ok(MaybeTlsStream::Tls(Box::new(tls?)));
+        }
+        Ok(MaybeTlsStream::Plain(stream))
+    }
+
     async fn serve_connection(
         self: Arc<Self>,
-        stream: TcpStream,
+        stream: MaybeTlsStream,
         peer: std::net::SocketAddr,
     ) -> Result<(), ServerError> {
         // Rate limiter: reject banned IPs before the WebSocket upgrade so
@@ -1070,7 +1157,7 @@ impl WscallServer {
     /// the read and write halves of the stream.
     async fn perform_ecdh_handshake(
         &self,
-        websocket: &mut WebSocketStream<TcpStream>,
+        websocket: &mut WebSocketStream<MaybeTlsStream>,
     ) -> Result<(FrameCodec, EncryptionKind), ServerError> {
         // 1. Generate server keypair.
         let keypair = EcdhKeypair::generate()?;

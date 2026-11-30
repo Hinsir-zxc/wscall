@@ -7,9 +7,9 @@ This workspace publishes a crate family with dependency ordering:
 3. `wscall-client`
 4. `wscall`
 
-Current target release: `0.7.0`
+Current target release: `0.7.1`
 
-> **Client/server configurability release**: `0.7.0` opens up the previously hard-coded timing and pacing knobs — client `request_timeout` / `handshake_timeout` / `heartbeat_interval` / `idle_timeout` / reconnect backoff / default `metadata` (plus per-call `CallOptions` overrides via `call_with` / `send_event_with`), matching JS SDK knobs, and server `with_idle_timeout` / `with_handshake_timeout` / `with_heartbeat_interval` / `with_outbound_queue_capacity`. All defaults are unchanged, so upgrades alone do not alter behavior; the wire protocol stays at v3. The Rust public API gains new public fields on `WscallClientConfig` (breaking for exhaustive struct-literal construction under 0.x SemVer) — all four crates must be upgraded together. The companion `wscall-client-js` SDK received matching knobs and an automatic cipher-backend load fix. See the `[0.7.0]` entry in `CHANGELOG.md` for full details.
+> **Transport TLS release**: `0.7.1` lets the server terminate TLS itself (`with_tls_pem` / `with_tls_config` / `is_tls`, rustls behind the opt-in `tls` feature) and teaches the Rust client to dial `wss://` behind a matching feature. The wire protocol stays at v3 and a default build still compiles no crypto backend in. The change is additive — no existing signature or default behavior moved; the only caveat shows up once a consumer enables `tls`, where a `ServerError` exhaustive match needs an arm for the new `TlsConfig` variant. It takes the patch slot rather than a minor bump because it breaks nothing and `wscall-protocol` has no source changes, which keeps that crate out of this publish (see below). Note the flip side: a caret dependency on `0.7` will pull this in on `cargo update`. See the `[0.7.1]` entry in `CHANGELOG.md` for full details.
 
 ## Pre-release checks
 
@@ -21,17 +21,33 @@ cargo clippy --workspace --all-features --all-targets -- -D warnings
 cargo test --workspace --all-features
 ```
 
-Validate the protocol crate package first:
+Because `tls` is opt-in, the feature-off paths need their own run — an all-features build never
+compiles the plaintext stream variant or the `is_tls()` fallback:
 
 ```bash
-cargo package -p wscall-protocol
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Confirm the feature really is isolating, i.e. a default build links no rustls:
+
+```bash
+cargo tree -p wscall-server -e normal | grep -c rustls   # expect 0
+cargo tree -p wscall-server --features tls -e normal | grep rustls | sort -u
+```
+
+Validate the crate at the bottom of the chain that is actually being published (for `0.7.1`
+that is `wscall-server`, since `wscall-protocol` is unchanged and stays at `0.7.0`):
+
+```bash
+cargo package -p wscall-server
 ```
 
 Update release-facing documents before publishing:
 
 1. Move relevant items from `Unreleased` to the target version in `CHANGELOG.md`.
 2. Confirm `README.md` still reflects the current examples, lifecycle APIs, reconnect behavior, authentication, rate limiting, and feature flags.
-3. Confirm the version number is aligned across the workspace and all internal dependency pins.
+3. Confirm the version number is aligned across the workspace, and that each internal dependency pin still resolves — a pin one level below the workspace version is intentional only when that crate has no source changes in this release.
 4. Confirm `RELEASE.md` still reflects the current publish order and target version.
 
 ## Dependency publish caveat
@@ -47,6 +63,20 @@ That means:
 3. Then run `cargo package -p wscall-server` and publish it.
 4. Repeat for `wscall-client`.
 5. Finally package and publish `wscall`.
+
+**Exception for `0.7.1`**: `wscall-protocol` has no source changes in this release and every pin
+on it stays at `0.7.0`, which the published registry can already satisfy — so steps 1–2 are
+skipped and only three crates are published: `wscall-server`, `wscall-client`, `wscall`. A
+release that does change the protocol crate must move those pins to the target version again and
+returns to the full sequence above.
+
+The facade is the exception to the exception: its `wscall-server` / `wscall-client` pins carry
+`0.7.1`, because the facade's `tls` feature forwards into features that only exist there. Leaving
+those pins at `0.7.0` resolves to the published crates and fails with
+`wscall-client depends on feature tls but ... does not have that feature` — a manifest bug, not a
+sequencing wait. Confirm the difference with `cargo package -p wscall --no-verify --allow-dirty`
+before publishing: the expected failure at this point is `candidate versions found which didn't
+match: 0.7.0, 0.6.0, ...`, which clears once server and client are live.
 
 ## Suggested command sequence
 
@@ -67,12 +97,14 @@ cargo package -p wscall
 cargo publish -p wscall
 ```
 
+For `0.7.1`, drop the first block and start at `wscall-server`.
+
 ## Release preflight checklist
 
 Run through this list before the first `cargo publish`:
 
 1. Working tree is clean or intentionally dirty for a local dry run.
-2. Workspace version is set to `0.7.0` and internal crate dependency pins also use `0.7.0`.
+2. Workspace version is set to `0.7.1`. The pins on `wscall-protocol` stay at `0.7.0` (unchanged crate, no republish), while the facade's pins on `wscall-server` and `wscall-client` carry `0.7.1` so the forwarded `tls` feature resolves.
 3. `CHANGELOG.md` includes the target version notes.
 4. `README.md` quick-start commands still work.
 5. Workspace quality gates pass.

@@ -458,6 +458,11 @@ pub enum ServerError {
     OutboundQueueFull(String),
     #[error("authentication failed: {0}")]
     AuthFailed(String),
+    /// TLS material was rejected while configuring the listener. Only reachable
+    /// with the `tls` feature, since there is nothing to configure without it.
+    #[cfg(feature = "tls")]
+    #[error("tls configuration error: {0}")]
+    TlsConfig(String),
 }
 
 /// Context passed to the server `auth_handler` during the handshake phase.

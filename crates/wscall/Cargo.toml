@@ -20,19 +20,29 @@ default = []
 server = ["dep:wscall-server"]
 client = ["dep:wscall-client"]
 full = ["server", "client"]
+# Enables TLS on whichever half is selected: the server terminates it, the client
+# talks wss://. The `?` suffixes are required because both dependencies are optional.
+tls = ["wscall-server?/tls", "wscall-client?/tls"]
 
 [dependencies]
 regex.workspace = true
 validator.workspace = true
-wscall-client = { path = "../wscall-client", version = "0.7.0", optional = true }
+# The server/client pins carry the target version because the `tls` feature below
+# forwards into them, and the already-published 0.7.0 has no such feature to
+# resolve against. `wscall-protocol` needs no source change here, so its pin stays
+# where the published registry can satisfy it.
+wscall-client = { path = "../wscall-client", version = "0.7.1", optional = true }
 wscall-protocol = { path = "../wscall-protocol", version = "0.7.0" }
-wscall-server = { path = "../wscall-server", version = "0.7.0", optional = true }
+wscall-server = { path = "../wscall-server", version = "0.7.1", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
 futures-util.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
 tracing-subscriber.workspace = true
 
